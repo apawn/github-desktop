@@ -1,0 +1,45 @@
+@import '../mixins';
+
+.commit-details {
+  display: flex;
+  flex-direction: row;
+  flex: 1;
+  overflow: hidden;
+  min-height: 150px;
+
+  .fill-window {
+    // necessary for "no files in commit" view to
+    // look right alongside blank diff
+    border-right: var(--base-border);
+  }
+
+  .file-list-header {
+    background: var(--box-alt-background-color);
+    border-bottom: 1px solid var(--box-border-color);
+    border-right: var(--base-border);
+    display: flex;
+    align-items: center;
+    gap: var(--spacing-half);
+    height: 30px;
+    flex: 0 0 auto;
+    padding: 0 var(--spacing-half);
+    container-type: inline-size;
+
+    .text-box-component,
+    input {
+      min-width: 0;
+    }
+
+    span {
+      color: var(--text-secondary-color);
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+
+    @container (max-width: 195px) {
+      span {
+        display: none;
+      }
+    }
+  }
+}

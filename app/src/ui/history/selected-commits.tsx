@@ -1,0 +1,578 @@
+import * as React from 'react'
+import { startFileDrag, writeClipboardText } from '../main-process-proxy'
+import * as Path from 'path'
+import { EOL } from 'os'
+import memoizeOne from 'memoize-one'
+import { TextBox } from '../lib/text-box'
+import { search } from '../octicons/octicons.generated'
+
+import { Repository } from '../../models/repository'
+import { CommittedFileChange } from '../../models/status'
+import { Commit } from '../../models/commit'
+import { IDiff, ImageDiffType } from '../../models/diff'
+
+import { encodePathAsUrl } from '../../lib/path'
+import { revealInFileManager } from '../../lib/app-shell'
+
+import { openFile } from '../lib/open-file'
+import {
+  CopyFilePathLabel,
+  DefaultEditorLabel,
+  RevealInFileManagerLabel,
+  OpenWithDefaultProgramLabel,
+  CopyRelativeFilePathLabel,
+  CopySelectedPathsLabel,
+  CopySelectedRelativePathsLabel,
+} from '../lib/context-menu'
+import { getDefaultFileAction } from '../lib/default-file-action'
+import { ThrottledScheduler } from '../lib/throttled-scheduler'
+
+import { Dispatcher } from '../dispatcher'
+import { Resizable } from '../resizable'
+import { showContextualMenu } from '../../lib/menu-item'
+
+import { FileList } from './file-list'
+import { SeamlessDiffSwitcher } from '../diff/seamless-diff-switcher'
+import { getDotComAPIEndpoint } from '../../lib/api'
+import { IMenuItem } from '../../lib/menu-item'
+import { IChangesetData } from '../../lib/git'
+import { IConstrainedValue } from '../../lib/app-state'
+import { clamp } from '../../lib/clamp'
+import { pathExists } from '../../lib/path-exists'
+import { UnreachableCommitsTab } from './unreachable-commits-dialog'
+import { ExpandableCommitSummary } from './expandable-commit-summary'
+import { DiffHeader } from '../diff/diff-header'
+import { Account } from '../../models/account'
+import { Emoji } from '../../lib/emoji'
+
+interface ISelectedCommitsProps {
+  readonly repository: Repository
+  readonly dispatcher: Dispatcher
+  readonly emoji: Map<string, Emoji>
+  readonly selectedCommits: ReadonlyArray<Commit>
+  readonly shasInDiff: ReadonlyArray<string>
+  readonly localCommitSHAs: ReadonlyArray<string>
+  readonly changesetData: IChangesetData
+  readonly selectedFile: CommittedFileChange | null
+  readonly currentDiff: IDiff | null
+  readonly commitSummaryWidth: IConstrainedValue
+  readonly selectedDiffType: ImageDiffType
+  /** The name of the currently selected external editor */
+  readonly externalEditorLabel?: string
+
+  /**
+   * Called to open a file using the user's configured applications
+   *
+   * @param path The path of the file relative to the root of the repository
+   */
+  readonly onOpenInExternalEditor: (path: string) => void
+  readonly onViewCommitOnGitHub: (SHA: string, filePath?: string) => void
+  readonly hideWhitespaceInDiff: boolean
+
+  /** Whether we should display side by side diffs. */
+  readonly showSideBySideDiff: boolean
+
+  /** Called when the user requests to open a submodule. */
+  readonly onOpenSubmodule: (fullPath: string) => void
+
+  /**
+   * Called when the user is viewing an image diff and requests
+   * to change the diff presentation mode.
+   */
+  readonly onChangeImageDiffType: (type: ImageDiffType) => void
+
+  /** Called when the user opens the diff options popover */
+  readonly onDiffOptionsOpened: () => void
+
+  /** Whether or not to show the drag overlay */
+  readonly showDragOverlay: boolean
+
+  /** Whether or not the selection of commits is contiguous */
+  readonly isContiguous: boolean
+
+  readonly accounts: ReadonlyArray<Account>
+}
+
+interface ISelectedCommitsState {
+  readonly isExpanded: boolean
+  readonly filterText: string
+  readonly selectedPaths: ReadonlyArray<string>
+}
+
+/** The History component. Contains the commit list, commit summary, and diff. */
+export class SelectedCommits extends React.Component<
+  ISelectedCommitsProps,
+  ISelectedCommitsState
+> {
+  private readonly loadChangedFilesScheduler = new ThrottledScheduler(200)
+
+  private readonly filterFiles = memoizeOne(
+    (files: ReadonlyArray<CommittedFileChange>, text: string) => {
+      const query = text.trim().toLowerCase()
+      return query.length === 0
+        ? files
+        : files.filter(file =>
+            Path.basename(file.path).toLowerCase().includes(query)
+          )
+    }
+  )
+
+  private readonly indexFiles = memoizeOne(
+    (files: ReadonlyArray<CommittedFileChange>) =>
+      new Map(files.map((file, index) => [file.path, index]))
+  )
+
+  public constructor(props: ISelectedCommitsProps) {
+    super(props)
+
+    this.state = {
+      isExpanded: false,
+      filterText: '',
+      selectedPaths: [],
+    }
+  }
+
+  private get visibleFiles() {
+    return this.filterFiles(
+      this.props.changesetData.files,
+      this.state.filterText
+    )
+  }
+
+  private onFilterChanged = (filterText: string) => {
+    const { changesetData, selectedFile } = this.props
+    const files = this.filterFiles(changesetData.files, filterText)
+    const visiblePaths = this.indexFiles(files)
+    const selectedPaths = this.state.selectedPaths.filter(path =>
+      visiblePaths.has(path)
+    )
+    this.setState({ filterText, selectedPaths })
+    if (
+      files.length > 0 &&
+      (!selectedFile || !visiblePaths.has(selectedFile.path))
+    ) {
+      const next =
+        files.find(file => file.path === selectedPaths.at(-1)) ?? files[0]
+      this.props.dispatcher.changeFileSelection(this.props.repository, next)
+    }
+  }
+
+  private onSelectionChanged = (rows: ReadonlyArray<number>) => {
+    const files = this.visibleFiles
+    const selectedPaths = rows.map(row => files[row].path)
+    const active = files[rows[rows.length - 1]]
+    this.setState({ selectedPaths })
+    if (active && active.path !== this.props.selectedFile?.path) {
+      this.props.dispatcher.changeFileSelection(this.props.repository, active)
+    }
+  }
+
+  private onDragFile = (file: CommittedFileChange) => {
+    const { selectedPaths } = this.state
+    const paths = selectedPaths.includes(file.path)
+      ? selectedPaths
+      : [file.path]
+    startFileDrag(this.props.repository.path, paths)
+  }
+
+  private onRowDoubleClick = (row: number) => {
+    this.props.onOpenInExternalEditor(this.visibleFiles[row].path)
+  }
+
+  public componentWillReceiveProps(nextProps: ISelectedCommitsProps) {
+    if (
+      this.props.repository.id !== nextProps.repository.id ||
+      this.props.selectedCommits.map(c => c.sha).join() !==
+        nextProps.selectedCommits.map(c => c.sha).join()
+    ) {
+      this.setState({ isExpanded: false, filterText: '', selectedPaths: [] })
+    }
+  }
+
+  public componentWillUnmount() {
+    this.loadChangedFilesScheduler.clear()
+  }
+
+  private renderDiff() {
+    const file = this.props.selectedFile
+    const diff = this.props.currentDiff
+
+    if (this.state.filterText && this.visibleFiles.length === 0) {
+      return <div className="panel blankslate" id="diff" />
+    }
+
+    if (file == null) {
+      // don't show both 'empty' messages
+      const message =
+        this.props.changesetData.files.length === 0 ? '' : 'No file selected'
+
+      return (
+        <div className="panel blankslate" id="diff">
+          {message}
+        </div>
+      )
+    }
+
+    return (
+      <div className="diff-container">
+        {this.renderDiffHeader()}
+        <SeamlessDiffSwitcher
+          repository={this.props.repository}
+          imageDiffType={this.props.selectedDiffType}
+          file={file}
+          diff={diff}
+          readOnly={true}
+          hideWhitespaceInDiff={this.props.hideWhitespaceInDiff}
+          showDiffCheckMarks={false}
+          showSideBySideDiff={this.props.showSideBySideDiff}
+          onChangeImageDiffType={this.props.onChangeImageDiffType}
+          onHideWhitespaceInDiffChanged={this.onHideWhitespaceInDiffChanged}
+          onOpenSubmodule={this.props.onOpenSubmodule}
+        />
+      </div>
+    )
+  }
+
+  private renderDiffHeader() {
+    const { selectedFile } = this.props
+    if (selectedFile === null) {
+      return null
+    }
+
+    const { path, status } = selectedFile
+
+    return (
+      <DiffHeader
+        diff={this.props.currentDiff}
+        path={path}
+        status={status}
+        showSideBySideDiff={this.props.showSideBySideDiff}
+        onShowSideBySideDiffChanged={this.onShowSideBySideDiffChanged}
+        hideWhitespaceInDiff={this.props.hideWhitespaceInDiff}
+        onHideWhitespaceInDiffChanged={this.onHideWhitespaceInDiffChanged}
+        onDiffOptionsOpened={this.props.onDiffOptionsOpened}
+      />
+    )
+  }
+
+  private renderCommitSummary(commits: ReadonlyArray<Commit>) {
+    return (
+      <ExpandableCommitSummary
+        selectedCommits={commits}
+        shasInDiff={this.props.shasInDiff}
+        changesetData={this.props.changesetData}
+        emoji={this.props.emoji}
+        repository={this.props.repository}
+        onExpandChanged={this.onExpandChanged}
+        isExpanded={this.state.isExpanded}
+        onHighlightShas={this.onHighlightShas}
+        showUnreachableCommits={this.showUnreachableCommits}
+        accounts={this.props.accounts}
+      />
+    )
+  }
+
+  private showUnreachableCommits = (selectedTab: UnreachableCommitsTab) => {
+    this.props.dispatcher.showUnreachableCommits(selectedTab)
+  }
+
+  private onHighlightShas = (shasToHighlight: ReadonlyArray<string>) => {
+    this.props.dispatcher.updateShasToHighlight(
+      this.props.repository,
+      shasToHighlight
+    )
+  }
+
+  private onExpandChanged = (isExpanded: boolean) => {
+    this.setState({ isExpanded })
+  }
+
+  private onHideWhitespaceInDiffChanged = (hideWhitespaceInDiff: boolean) => {
+    return this.props.dispatcher.onHideWhitespaceInHistoryDiffChanged(
+      hideWhitespaceInDiff,
+      this.props.repository,
+      this.props.selectedFile as CommittedFileChange
+    )
+  }
+
+  private onShowSideBySideDiffChanged = (showSideBySideDiff: boolean) => {
+    this.props.dispatcher.onShowSideBySideDiffChanged(showSideBySideDiff)
+  }
+
+  private onCommitSummaryReset = () => {
+    this.props.dispatcher.resetCommitSummaryWidth()
+  }
+
+  private onCommitSummaryResize = (width: number) => {
+    this.props.dispatcher.setCommitSummaryWidth(width)
+  }
+
+  private renderFileList() {
+    const files = this.props.changesetData.files
+    if (files.length === 0) {
+      return <div className="fill-window">No files in commit</div>
+    }
+
+    const availableWidth = clamp(this.props.commitSummaryWidth) - 1
+    const visible = this.visibleFiles
+    const { filterText, selectedPaths } = this.state
+    const { selectedFile } = this.props
+    const paths =
+      selectedPaths.length > 0
+        ? selectedPaths
+        : selectedFile
+        ? [selectedFile.path]
+        : []
+    const indexes = this.indexFiles(visible)
+    const rows = paths.flatMap(path => indexes.get(path) ?? [])
+    const count =
+      visible.length === files.length
+        ? String(files.length)
+        : `${visible.length} of ${files.length}`
+    const summary = rows.length > 1 ? `${rows.length} selected` : count
+    const label =
+      rows.length > 1
+        ? summary
+        : `${count} changed ${files.length === 1 ? 'file' : 'files'}`
+
+    return (
+      <>
+        <div className="file-list-header">
+          <TextBox
+            type="search"
+            placeholder="Filter by filename"
+            ariaLabel="Filter changed files by filename"
+            prefixedIcon={search}
+            value={filterText}
+            onValueChanged={this.onFilterChanged}
+          />
+          <span role="status" aria-label={label}>
+            {availableWidth >= 290 ? label : summary}
+          </span>
+        </div>
+        {visible.length === 0 ? (
+          <div className="file-list blankslate">No matching files</div>
+        ) : (
+          <FileList
+            key={filterText}
+            files={visible}
+            selectedRows={rows}
+            onSelectionChanged={this.onSelectionChanged}
+            availableWidth={availableWidth}
+            onContextMenu={this.onContextMenu}
+            onDragFile={this.onDragFile}
+            onRowDoubleClick={this.onRowDoubleClick}
+          />
+        )}
+      </>
+    )
+  }
+
+  /**
+   * Open file with default application.
+   *
+   * @param path The path of the file relative to the root of the repository
+   */
+  private onOpenItem = (path: string) => {
+    const fullPath = Path.join(this.props.repository.path, path)
+    openFile(fullPath, this.props.dispatcher)
+  }
+
+  public render() {
+    const { selectedCommits, isContiguous } = this.props
+
+    if (selectedCommits.length > 1 && !isContiguous) {
+      return this.renderMultipleCommitsBlankSlate()
+    }
+
+    if (selectedCommits.length === 0) {
+      return <NoCommitSelected />
+    }
+
+    const className = this.state.isExpanded ? 'expanded' : 'collapsed'
+    const { commitSummaryWidth } = this.props
+
+    return (
+      <div id="history" className={className}>
+        {this.renderCommitSummary(selectedCommits)}
+        <div className="commit-details">
+          <Resizable
+            width={commitSummaryWidth.value}
+            minimumWidth={commitSummaryWidth.min}
+            maximumWidth={commitSummaryWidth.max}
+            onResize={this.onCommitSummaryResize}
+            onReset={this.onCommitSummaryReset}
+            description="Selected commit file list"
+          >
+            {this.renderFileList()}
+          </Resizable>
+          {this.renderDiff()}
+        </div>
+        {this.renderDragOverlay()}
+      </div>
+    )
+  }
+
+  private renderDragOverlay(): JSX.Element | null {
+    if (!this.props.showDragOverlay) {
+      return null
+    }
+
+    return <div id="drag-overlay-background"></div>
+  }
+
+  private renderMultipleCommitsBlankSlate(): JSX.Element {
+    const BlankSlateImage = encodePathAsUrl(
+      __dirname,
+      'static/empty-no-commit.svg'
+    )
+
+    return (
+      <div id="multiple-commits-selected" className="blankslate">
+        <div className="panel blankslate">
+          <img src={BlankSlateImage} className="blankslate-image" alt="" />
+          <div>
+            <p>
+              Unable to display diff when multiple non-consecutive selected.
+            </p>
+            <div>You can:</div>
+            <ul>
+              <li>
+                Select a single commit or a range of consecutive commits to view
+                a diff.
+              </li>
+              <li>Drag the commits to the branch menu to cherry-pick them.</li>
+              <li>Drag the commits to squash or reorder them.</li>
+              <li>Right click on multiple commits to see options.</li>
+            </ul>
+          </div>
+        </div>
+        {this.renderDragOverlay()}
+      </div>
+    )
+  }
+
+  private onContextMenu = async (
+    file: CommittedFileChange,
+    event: React.MouseEvent<HTMLDivElement>
+  ) => {
+    event.preventDefault()
+
+    const {
+      selectedCommits,
+      localCommitSHAs,
+      repository,
+      externalEditorLabel,
+    } = this.props
+
+    const { selectedPaths } = this.state
+    if (selectedPaths.length > 1 && selectedPaths.includes(file.path)) {
+      showContextualMenu([
+        {
+          label: CopySelectedPathsLabel,
+          action: () =>
+            writeClipboardText(
+              selectedPaths
+                .map(path => Path.join(repository.path, path))
+                .join(EOL)
+            ),
+        },
+        {
+          label: CopySelectedRelativePathsLabel,
+          action: () =>
+            writeClipboardText(
+              selectedPaths.map(path => Path.normalize(path)).join(EOL)
+            ),
+        },
+      ])
+      return
+    }
+
+    const fullPath = Path.join(repository.path, file.path)
+    const fileExistsOnDisk = await pathExists(fullPath)
+    if (!fileExistsOnDisk) {
+      showContextualMenu([
+        {
+          label: __DARWIN__
+            ? 'File Does Not Exist on Disk'
+            : 'File does not exist on disk',
+          enabled: false,
+        },
+      ])
+      return
+    }
+
+    const canOpenWithDefaultProgram = getDefaultFileAction(fullPath) === 'open'
+    const openInExternalEditor = externalEditorLabel
+      ? `Open in ${externalEditorLabel}`
+      : DefaultEditorLabel
+
+    const items: IMenuItem[] = [
+      {
+        label: RevealInFileManagerLabel,
+        action: () => revealInFileManager(repository, file.path),
+        enabled: fileExistsOnDisk,
+      },
+      {
+        label: openInExternalEditor,
+        action: () => this.props.onOpenInExternalEditor(file.path),
+        enabled: fileExistsOnDisk,
+      },
+      {
+        label: OpenWithDefaultProgramLabel,
+        action: () => this.onOpenItem(file.path),
+        enabled: canOpenWithDefaultProgram && fileExistsOnDisk,
+      },
+      { type: 'separator' },
+      {
+        label: CopyFilePathLabel,
+        action: () => writeClipboardText(fullPath),
+      },
+      {
+        label: CopyRelativeFilePathLabel,
+        action: () => writeClipboardText(Path.normalize(file.path)),
+      },
+      { type: 'separator' },
+    ]
+
+    let viewOnGitHubLabel = 'View on GitHub'
+    const gitHubRepository = repository.gitHubRepository
+
+    if (
+      gitHubRepository &&
+      gitHubRepository.endpoint !== getDotComAPIEndpoint()
+    ) {
+      viewOnGitHubLabel = 'View on GitHub Enterprise'
+    }
+
+    items.push({
+      label: viewOnGitHubLabel,
+      action: () => this.onViewOnGitHub(selectedCommits[0].sha, file),
+      enabled:
+        selectedCommits.length === 1 &&
+        !localCommitSHAs.includes(selectedCommits[0].sha) &&
+        !!gitHubRepository &&
+        this.props.selectedCommits.length > 0,
+    })
+
+    showContextualMenu(items)
+  }
+
+  private onViewOnGitHub = (sha: string, file: CommittedFileChange) => {
+    this.props.onViewCommitOnGitHub(sha, file.path)
+  }
+}
+
+function NoCommitSelected() {
+  const BlankSlateImage = encodePathAsUrl(
+    __dirname,
+    'static/empty-no-commit.svg'
+  )
+
+  return (
+    <div className="panel blankslate">
+      <img src={BlankSlateImage} className="blankslate-image" alt="" />
+      No commit selected
+    </div>
+  )
+}
