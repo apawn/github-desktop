@@ -12,3 +12,9 @@ export const directoryExists = async (path: string) => {
     return false
   }
 }
+
+/** Keep existing directories in the order they were supplied. */
+export async function filterDirectories(paths: ReadonlyArray<string>) {
+  const directories = await Promise.all(paths.map(directoryExists))
+  return paths.filter((_, index) => directories[index])
+}

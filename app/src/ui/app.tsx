@@ -178,6 +178,7 @@ import * as ipcRenderer from '../lib/ipc-renderer'
 import { DiscardChangesRetryDialog } from './discard-changes/discard-changes-retry-dialog'
 import { PullRequestReview } from './notifications/pull-request-review'
 import { getRepositoryType } from '../lib/git'
+import { filterDirectories } from '../lib/directory-exists'
 import { SSHUserPassword } from './ssh/ssh-user-password'
 import { showContextualMenu } from '../lib/menu-item'
 import { UnreachableCommitsDialog } from './history/unreachable-commits-dialog'
@@ -1236,7 +1237,15 @@ export class App extends React.Component<IAppProps, IAppState> {
   }
 
   private async handleDragAndDrop(fileList: FileList) {
-    const paths = Array.from(fileList, webUtils.getPathForFile)
+    // A native file drag from Changes or History can land back in this window.
+    // Only directories are candidates for either repository import flow.
+    const paths = await filterDirectories(
+      Array.from(fileList, webUtils.getPathForFile)
+    )
+    if (paths.length === 0) {
+      return
+    }
+
     const { dispatcher } = this.props
 
     // If they're bulk adding repositories then just blindly try to add them.
@@ -1249,7 +1258,7 @@ export class App extends React.Component<IAppProps, IAppState> {
         dispatcher.recordAddExistingRepository()
         await dispatcher.selectRepository(addedRepositories[0])
       }
-    } else if (paths.length === 1) {
+    } else {
       // user may accidentally provide a folder within the repository
       // this ensures we use the repository root, if it is actually a repository
       // otherwise we consider it an untracked repository
